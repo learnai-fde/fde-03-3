@@ -1,37 +1,61 @@
-"""Stateful workflow execution with JSON checkpointing and HITL approval gates."""
-
+"""Stateful workflow execution with JSON checkpointing and HITL gates."""
 from __future__ import annotations
 
-import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from fde_03_3.schemas import ApprovalDecision, WorkflowState, _require_non_blank
+from fde_03_3.schemas import ApprovalDecision, WorkflowState, _require_non_blank, _validate_run_id
 
-SideEffectHandler = Callable[[dict[str, Any]], str]
+SideEffectHandler = Callable[[dict[str, Any], str], str]
+ApprovalVerifier = Callable[[ApprovalDecision, WorkflowState], bool]
+
+
+def _require_handler_result(result: str) -> str:
+    """Require a non-blank string result from the external side-effect handler."""
+    if not isinstance(result, str) or not result.strip():
+        raise ValueError("Side-effect handler must return a non-blank string")
+    return result
 
 
 class JsonStateStore:
-    """File-backed JSON store for persisting WorkflowState snapshots by run_id."""
+    """Single-writer teaching store; not a multi-worker transactional database."""
 
     def __init__(self, directory: Path) -> None:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
 
     def _path_for(self, run_id: str) -> Path:
-        clean_id = _require_non_blank(run_id, "run_id")
-        return self.directory / f"{clean_id}.json"
+        return self.directory / f"{_validate_run_id(run_id)}.json"
 
     def save(self, state: WorkflowState) -> None:
         path = self._path_for(state.run_id)
-        path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+        payload = state.model_dump_json(indent=2)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.directory,
+                prefix=f".{state.run_id}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temp_file:
+                temp_path = Path(temp_file.name)
+                temp_file.write(payload)
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None and temp_path.exists():
+                temp_path.unlink()
 
     def load(self, run_id: str) -> WorkflowState:
         path = self._path_for(run_id)
         if not path.exists():
             raise KeyError(f"Workflow run not found: {run_id}")
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return WorkflowState.model_validate(raw)
+        return WorkflowState.model_validate_json(path.read_text(encoding="utf-8"))
 
 
 def start_or_pause_workflow(
@@ -39,14 +63,22 @@ def start_or_pause_workflow(
     run_id: str,
     workflow_name: str,
     pending_action: dict[str, Any],
+    idempotency_key: str,
     requires_approval_for_side_effect: bool = True,
     side_effect_handler: SideEffectHandler | None = None,
 ) -> WorkflowState:
-    """Start a workflow run; pause before external side effects if approval is required."""
-    clean_run_id = _require_non_blank(run_id, "run_id")
+    """Create a run and pause before a side effect unless approval is not required."""
+    clean_run_id = _validate_run_id(run_id)
     clean_name = _require_non_blank(workflow_name, "workflow_name")
+    clean_key = _require_non_blank(idempotency_key, "idempotency_key")
     if not pending_action:
         raise ValueError("pending_action must not be empty")
+    try:
+        store.load(clean_run_id)
+    except KeyError:
+        pass
+    else:
+        raise ValueError(f"Workflow run already exists: {clean_run_id}")
 
     state = WorkflowState(
         run_id=clean_run_id,
@@ -54,10 +86,10 @@ def start_or_pause_workflow(
         status="running",
         current_step=1,
         requires_approval_for_side_effect=requires_approval_for_side_effect,
+        idempotency_key=clean_key,
         pending_action=dict(pending_action),
         completed_steps=["validate_request"],
     )
-
     if requires_approval_for_side_effect:
         state.status = "awaiting_approval"
         state.current_step = 2
@@ -67,10 +99,17 @@ def start_or_pause_workflow(
     if side_effect_handler is None:
         raise ValueError("side_effect_handler is required when approval is not required")
 
-    state.side_effect_result = side_effect_handler(dict(pending_action))
-    state.completed_steps.append("execute_side_effect")
-    state.current_step = 3
-    state.status = "completed"
+    store.save(state)
+    try:
+        state.side_effect_result = _require_handler_result(
+            side_effect_handler(dict(state.pending_action), state.idempotency_key)
+        )
+        state.completed_steps.append("execute_side_effect")
+        state.current_step = 3
+        state.status = "completed"
+    except Exception as exc:
+        state.error_message = f"{type(exc).__name__}: {exc}"
+        state.status = "failed"
     store.save(state)
     return state
 
@@ -78,31 +117,42 @@ def start_or_pause_workflow(
 def apply_approval_and_resume(
     store: JsonStateStore,
     decision: ApprovalDecision,
+    approval_verifier: ApprovalVerifier,
     side_effect_handler: SideEffectHandler,
 ) -> WorkflowState:
-    """Record a human approval or rejection decision and resume or halt the run."""
+    """Verify, persist approval, then execute the side effect."""
     state = store.load(decision.run_id)
-    if decision.run_id != state.run_id:
-        raise ValueError("Approval decision run_id does not match persisted run state")
     if state.status != "awaiting_approval":
-        raise ValueError(
-            f"Cannot apply decision when run status is '{state.status}'; expected 'awaiting_approval'"
-        )
-    if not state.pending_action:
-        raise ValueError("Cannot resume workflow without a pending_action payload")
+        raise ValueError(f"Cannot apply decision in state '{state.status}'")
+    if state.pending_action is None:
+        raise ValueError("Cannot resume without a pending_action payload")
+    if approval_verifier(decision, state) is not True:
+        raise PermissionError("Approval decision was not authenticated and authorized")
 
-    state.approval_decision = decision
-
+    # validate_assignment=True checks every field assignment immediately.
+    # Build the decision + matching status together so the model validator
+    # never sees an invalid intermediate state.
+    state = WorkflowState.model_validate({
+        **state.model_dump(),
+        "approval_decision": decision,
+        "status": "approved" if decision.approved else "rejected",
+        "current_step": state.current_step + 1,
+    })
+    store.save(state)
     if not decision.approved:
-        state.status = "rejected"
-        state.current_step += 1
-        store.save(state)
         return state
 
     state.status = "running"
-    state.side_effect_result = side_effect_handler(dict(state.pending_action))
-    state.completed_steps.append("execute_side_effect")
-    state.current_step += 1
-    state.status = "completed"
+    store.save(state)  # Durable approval checkpoint before the external write.
+    try:
+        state.side_effect_result = _require_handler_result(
+            side_effect_handler(dict(state.pending_action), state.idempotency_key)
+        )
+        state.completed_steps.append("execute_side_effect")
+        state.current_step += 1
+        state.status = "completed"
+    except Exception as exc:
+        state.error_message = f"{type(exc).__name__}: {exc}"
+        state.status = "failed"
     store.save(state)
     return state
